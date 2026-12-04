@@ -60,12 +60,12 @@ test("a newer pending inbound supersedes an unanswered batch", () => {
     }), "superseded");
 });
 
-test("an unanswered active batch must retry", () => {
+test("an unanswered active batch is a terminal failure", () => {
     assert.equal(resolveBotBatchCompletion({
         sentCustomerReply: false,
         botActive: true,
         hasNewerPendingInbound: false,
-    }), "retry");
+    }), "failed");
 });
 
 test("an intentionally disabled bot may close the batch", () => {

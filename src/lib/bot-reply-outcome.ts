@@ -25,7 +25,7 @@ export function hasNewSentCustomerBotText(
     return isSentCustomerBotText(after) && after?.id !== before?.id;
 }
 
-export type BotBatchCompletionDecision = "sent" | "disabled" | "superseded" | "retry";
+export type BotBatchCompletionDecision = "sent" | "disabled" | "superseded" | "failed";
 
 export function resolveBotBatchCompletion(params: {
     sentCustomerReply: boolean;
@@ -35,5 +35,5 @@ export function resolveBotBatchCompletion(params: {
     if (params.sentCustomerReply) return "sent";
     if (!params.botActive) return "disabled";
     if (params.hasNewerPendingInbound) return "superseded";
-    return "retry";
+    return "failed";
 }

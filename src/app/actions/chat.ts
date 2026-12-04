@@ -53,6 +53,7 @@ import {
 } from "@/lib/inbound-ad-preview";
 
 const CATALOG_OFFER_EXPIRY_MS = 1000 * 60 * 90;
+const BOT_PENDING_MAX_AGE_MS = 15 * 60 * 1000;
 const KNOWLEDGE_IMAGE_URL_REGEX = /https?:\/\/[^\s<>"']+/gi;
 const KNOWLEDGE_MARKDOWN_LINK_WITH_URL_REGEX = /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/gi;
 const KNOWLEDGE_IMAGE_MIN_SCORE = 3;
@@ -1708,6 +1709,7 @@ async function maybeSendAutomatedReply(
                     messages: {
                         where: {
                             type: { not: "system" },
+                            NOT: { direction: "outbound", status: "failed" },
                         },
                         orderBy: [{ createdAt: "desc" }, { id: "desc" }],
                         take: 8,
@@ -2221,79 +2223,56 @@ export async function processQueuedInboundBatch(conversationId: string, queueJob
         select: { botActive: true, contactId: true },
     });
 
-    if (!conversation) {
-        await prisma.message.updateMany({
-            where: {
-                conversationId,
-                direction: "inbound",
-                botProcessedAt: null,
-            },
-            data: { botProcessedAt: new Date(), botBatchId: null },
-        });
-        return;
-    }
-    const automatedReplyActive = settings.isBotEnabled && conversation.botActive;
+    if (!conversation) return;
 
-    const batchId = queueJobId;
-    let batchMessages = await prisma.message.findMany({
-        where: { conversationId, botBatchId: queueJobId, botProcessedAt: null },
+    const pending = {
+        conversationId,
+        direction: "inbound",
+        botProcessedAt: null,
+        botInputText: { not: null },
+    };
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - BOT_PENDING_MAX_AGE_MS);
+    await prisma.message.updateMany({
+        where: { ...pending, createdAt: { lt: cutoff } },
+        data: { botProcessedAt: now, botBatchId: null },
+    });
+    const batchMessages = await prisma.message.findMany({
+        where: { ...pending, createdAt: { gte: cutoff } },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
     });
+    const latestMessage = batchMessages.at(-1);
+    if (!latestMessage) return;
 
-    if (batchMessages.length === 0) {
-        const pendingMessages = await prisma.message.findMany({
-            where: {
-                conversationId,
-                direction: "inbound",
-                botProcessedAt: null,
-                botInputText: { not: null },
-            },
-            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+    const batchMessageIds = batchMessages.map((message) => message.id);
+    // Persist the claim before AI or delivery. A failed send or worker restart
+    // must never make the same inbound message eligible for generation again.
+    const claimed = await prisma.$transaction(async (transaction) => {
+        const data = { botProcessedAt: now, botBatchId: null };
+        const result = await transaction.message.updateMany({
+            where: { ...pending, id: latestMessage.id },
+            data,
         });
-        if (pendingMessages.length === 0) return;
-
-        await prisma.message.updateMany({
-            where: {
-                id: { in: pendingMessages.map((message) => message.id) },
-                botProcessedAt: null,
-            },
-            data: { botBatchId: batchId },
+        if (result.count !== 1) return false;
+        await transaction.message.updateMany({
+            where: { ...pending, id: { in: batchMessageIds.slice(0, -1) } },
+            data,
         });
-        batchMessages = await prisma.message.findMany({
-            where: { conversationId, botBatchId: batchId, botProcessedAt: null },
-            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-        });
-    }
+        return true;
+    });
+    if (!claimed || !settings.isBotEnabled || !conversation.botActive) return;
 
-    if (batchMessages.length === 0) return;
-
-    const claimedBatchId = batchMessages[0].botBatchId;
     const batchText = batchMessages
         .map((message) => message.botInputText?.trim() || message.content.trim())
         .filter(Boolean)
         .join("\n");
-    const latestMessage = batchMessages[batchMessages.length - 1];
+    if (!batchText || shouldSkipAutoReplyText(batchText)) return;
+
     const storedAttribution = [...batchMessages]
         .reverse()
         .map((message) => message.botAttribution)
         .find((value) => value && typeof value === "object" && !Array.isArray(value));
     const latestBotReplyBefore = await getLatestSentCustomerBotText(conversationId);
-
-    if (!batchText || shouldSkipAutoReplyText(batchText)) {
-        await prisma.message.updateMany({
-            where: { conversationId, botBatchId: claimedBatchId },
-            data: { botProcessedAt: new Date(), botBatchId: null },
-        });
-        return;
-    }
-
-    if (!automatedReplyActive) {
-        await prisma.message.updateMany({
-            where: { conversationId, botBatchId: claimedBatchId },
-            data: { botProcessedAt: new Date(), botBatchId: null },
-        });
-        return;
-    }
 
     // Contact enrichment belongs to the same debounce window as the reply and
     // only runs while the bot is active. The enrichment service itself skips
@@ -2313,7 +2292,7 @@ export async function processQueuedInboundBatch(conversationId: string, queueJob
             storedAttribution as InboundAttribution | undefined,
             {
                 skipInitialDelay: true,
-                batchMessageIds: batchMessages.map((message) => message.id),
+                batchMessageIds,
             },
         );
     } catch (error) {
@@ -2328,7 +2307,6 @@ export async function processQueuedInboundBatch(conversationId: string, queueJob
                 direction: "inbound",
                 botProcessedAt: null,
                 botInputText: { not: null },
-                id: { notIn: batchMessages.map((message) => message.id) },
             },
             orderBy: [{ createdAt: "asc" }, { id: "asc" }],
             select: { id: true, createdAt: true },
@@ -2348,67 +2326,24 @@ export async function processQueuedInboundBatch(conversationId: string, queueJob
         queueJobId,
         messageCount: batchMessages.length,
         completion,
-        replyError: replyError instanceof Error ? replyError.message : null,
+        replyFailed: Boolean(replyError),
     });
 
-    if (completion === "superseded") {
-        await prisma.message.updateMany({
-            where: { conversationId, botBatchId: claimedBatchId, botProcessedAt: null },
-            data: { botBatchId: null },
-        });
-        const firstPendingMessage = await prisma.message.findFirst({
-            where: {
-                conversationId,
-                direction: "inbound",
-                botProcessedAt: null,
-                botBatchId: null,
-                botInputText: { not: null },
-            },
-            orderBy: [{ createdAt: "asc" }, { id: "asc" }],
-            select: { createdAt: true },
-        });
-        if (firstPendingMessage) {
-            const { enqueueBotReplyBatch } = await import("@/lib/bot-reply-queue");
-            await enqueueBotReplyBatch({
-                conversationId,
-                windowMs: settings.messageBatchWindowMs,
-                maxWaitMs: settings.messageBatchMaxWaitMs,
-                firstPendingAt: firstPendingMessage.createdAt,
-                deduplicationId: `${conversationId}-${Date.now()}`,
-            });
-        }
-        return;
-    }
-
-    if (completion === "retry") {
-        await prisma.message.updateMany({
-            where: { conversationId, botBatchId: claimedBatchId, botProcessedAt: null },
-            data: { botBatchId: null },
-        });
-        if (replyError) throw replyError;
-        throw new Error("The bot batch completed without sending a customer-facing response.");
-    }
-
-    await prisma.message.updateMany({
-        where: { conversationId, botBatchId: claimedBatchId },
-        data: { botProcessedAt: new Date(), botBatchId: null },
-    });
-
-    if (completion === "sent" && replyError) {
-        console.warn("[Bot Batch] Reply was sent but post-send processing failed", {
+    if (completion === "failed") {
+        console.warn("[Bot Batch] No reply sent; human review needed", {
             conversationId,
             queueJobId,
-            error: replyError instanceof Error ? replyError.message : String(replyError),
         });
     }
 
-    if (completion === "sent" && newerPendingMessage) {
+    if (latestConversation?.botActive && newerPendingMessage) {
         const { enqueueBotReplyBatch } = await import("@/lib/bot-reply-queue");
         await enqueueBotReplyBatch({
             conversationId,
             windowMs: settings.messageBatchWindowMs,
             maxWaitMs: settings.messageBatchMaxWaitMs,
             firstPendingAt: newerPendingMessage.createdAt,
+            deduplicationId: `${conversationId}-${newerPendingMessage.id}`,
         });
     }
 }
@@ -2417,12 +2352,18 @@ export async function recoverPendingInboundBatches() {
     const settings = await getSystemSettingsOrDefaults();
     if (!settings.messageBatchingEnabled) return 0;
 
+    const now = new Date();
+    const cutoff = new Date(now.getTime() - BOT_PENDING_MAX_AGE_MS);
+    const pending = { direction: "inbound", botProcessedAt: null, botInputText: { not: null } };
+    const expired = await prisma.message.updateMany({
+        where: { ...pending, createdAt: { lt: cutoff } },
+        data: { botProcessedAt: now, botBatchId: null },
+    });
+    if (expired.count > 0) {
+        console.warn("[Bot Batch] Expired pending inbound messages", { count: expired.count });
+    }
     const pendingMessages = await prisma.message.findMany({
-        where: {
-            direction: "inbound",
-            botProcessedAt: null,
-            botInputText: { not: null },
-        },
+        where: { ...pending, createdAt: { gte: cutoff } },
         orderBy: [{ createdAt: "asc" }, { id: "asc" }],
         select: { conversationId: true, createdAt: true },
     });
@@ -2736,22 +2677,39 @@ export async function processInboundMessage(
             await maybeCreateInboundAdPreviewSystemMessage(conversation.id, inboundAdPreviewPayload);
         }
 
-        // Create inbound message with optional media
-        const message = await prisma.message.create({
-            data: {
-                conversationId: conversation.id,
-                content: text,
-                direction: "inbound",
-                status: "delivered",
-                type: media?.type || "text",
-                mediaUrl: media?.mediaUrl || null,
-                mediaType: media?.mediaType || null,
-                mediaFileName: media?.mediaFileName || null,
-                providerMessageId: providerMessageId || null,
-                sourceType: normalizedSourceType,
-                sourceId: inboundSourceId,
-            },
-        });
+        // The preliminary lookup also recognizes legacy message IDs. The
+        // primary key makes concurrent deliveries of new provider events safe.
+        const inboundId = providerMessageId
+            ? "inbound_" + crypto.createHash("sha256")
+                .update(JSON.stringify([normalizedSourceType, inboundSourceId, normalizedFrom, providerMessageId]))
+                .digest("hex")
+            : undefined;
+        let message;
+        try {
+            message = await prisma.message.create({
+                data: {
+                    id: inboundId,
+                    conversationId: conversation.id,
+                    content: text,
+                    direction: "inbound",
+                    status: "delivered",
+                    type: media?.type || "text",
+                    mediaUrl: media?.mediaUrl || null,
+                    mediaType: media?.mediaType || null,
+                    mediaFileName: media?.mediaFileName || null,
+                    providerMessageId: providerMessageId || null,
+                    sourceType: normalizedSourceType,
+                    sourceId: inboundSourceId,
+                },
+            });
+        } catch (error) {
+            if (!inboundId || !error || typeof error !== "object" || !("code" in error) || error.code !== "P2002") {
+                throw error;
+            }
+            const duplicate = await prisma.message.findUnique({ where: { id: inboundId } });
+            if (!duplicate) throw error;
+            return { contact, conversation, message: duplicate, duplicate: true };
+        }
 
         // Update conversation activity timestamp
         await prisma.conversation.update({
@@ -2881,10 +2839,11 @@ export async function processInboundMessage(
                     firstPendingAt: firstPendingMessage?.createdAt || message.createdAt,
                 });
             } else if (bulkReplyResult.intent !== "stop" && shouldScheduleAutomatedReply) {
-                await prisma.message.update({
-                    where: { id: message.id },
+                const claimed = await prisma.message.updateMany({
+                    where: { id: message.id, botProcessedAt: null },
                     data: { botProcessedAt: new Date() },
                 });
+                if (claimed.count !== 1) return { contact, conversation, message };
                 void maybeSendAutomatedReply(conversation.id, message.id, botInputText, attribution).catch((error) => {
                     console.error("[Chatbot] Non-batched automated reply failed:", error);
                 });
@@ -2900,15 +2859,15 @@ export async function processInboundMessage(
         } catch (botError) {
             console.error("[Chatbot] Error scheduling automated reply:", botError);
             if (bulkReplyResult.intent !== "stop" && shouldScheduleAutomatedReply) {
+                const claimed = await prisma.message.updateMany({
+                    where: { id: message.id, botProcessedAt: null },
+                    data: { botProcessedAt: new Date(), botBatchId: null },
+                });
+                if (claimed.count !== 1) return { contact, conversation, message };
                 void maybeSendAutomatedReply(conversation.id, message.id, botInputText, attribution)
                     .catch((error) => {
                         console.error("[Chatbot] Fallback automated reply failed:", error);
-                    })
-                    .finally(() => prisma.message.update({
-                        where: { id: message.id },
-                        data: { botProcessedAt: new Date(), botBatchId: null },
-                    }).catch(() => undefined),
-                    );
+                    });
                 void enrichContactFromMessage(contact.id, botInputText || text).catch((error) => {
                     console.error("[AI Enrichment] Fallback enrichment failed:", error);
                 });

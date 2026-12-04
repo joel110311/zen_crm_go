@@ -238,6 +238,7 @@ async function generateConversationReplyResult(
                         type: {
                             not: "system",
                         },
+                        NOT: { direction: "outbound", status: "failed" },
                         ...(options?.excludeInboundMessageIds?.length
                             ? { id: { notIn: options.excludeInboundMessageIds } }
                             : {}),
