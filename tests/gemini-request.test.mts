@@ -135,7 +135,7 @@ test("router still tries Groq, experimental and then Gemini in saved order", { s
     assert.equal((requests[2].body.generationConfig as Record<string, unknown>).temperature, undefined);
 });
 
-test("custom OpenAI-compatible Gemini requests also succeed with Google's strict validation", { skip: !hasRouter }, async () => {
+test("custom Google Gemini providers route via native generateContent with minimal thinking and strict validation", { skip: !hasRouter }, async () => {
     const { api, requests } = harness({
         aiRouterEnabled: true, aiRouterTimeoutMs: 4000, aiRouterPrimaryEnabled: false, aiRouterFallbackEnabled: false,
         aiRouterCustomProviders: [
@@ -145,6 +145,9 @@ test("custom OpenAI-compatible Gemini requests also succeed with Google's strict
     });
     assert.equal(await api.generateCompletion([{ role: "system", content: "Devuelve JSON" }], 0.1), "Respuesta verificada");
     assert.equal(requests.length, 1);
-    assert.equal(requests[0].body.temperature, undefined);
-    assert.ok((requests[0].body.messages as Array<{ role: string }>).some(({ role }) => role === "user"));
+    assert.match(requests[0].url, /\/v1beta\/models\/gemini-3\.6-flash:generateContent/);
+    const genCfg = requests[0].body.generationConfig as Record<string, unknown>;
+    assert.equal(genCfg.temperature, undefined);
+    assert.equal((genCfg.thinkingConfig as Record<string, unknown>).thinkingLevel, "low");
+    assert.ok((requests[0].body.contents as Array<{ role: string }>).some(({ role }) => role === "user"));
 });

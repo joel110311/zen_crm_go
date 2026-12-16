@@ -117,14 +117,14 @@ function extractGeminiText(data: unknown) {
     const responseData = data as {
         candidates?: Array<{
             content?: {
-                parts?: Array<{ text?: string }>;
+                parts?: Array<{ text?: string; thought?: boolean }>;
             };
         }>;
     };
 
     return (
         responseData?.candidates?.[0]?.content?.parts
-            ?.map((part: { text?: string }) => part.text || "")
+            ?.filter((part) => !part.thought).map((part) => part.text || "")
             .join("")
             .trim() || ""
     );
@@ -145,9 +145,12 @@ export async function callGeminiGenerateContent(options: {
     payload: GeminiGenerateContentPayload;
     maxRetriesPerModel?: number;
     timeoutMs?: number;
+    skipModelDiscovery?: boolean;
 }) {
-    const { apiKey, preferredModel, payload, maxRetriesPerModel = 1, timeoutMs } = options;
-    const discoveredModels = await fetchAvailableGeminiModels(apiKey, timeoutMs);
+    const { apiKey, preferredModel, payload, maxRetriesPerModel = 1, timeoutMs, skipModelDiscovery = false } = options;
+    const discoveredModels = skipModelDiscovery
+        ? getCachedGeminiModels(apiKey)
+        : await fetchAvailableGeminiModels(apiKey, timeoutMs);
     const baseCandidates = buildGeminiModelCandidates(preferredModel);
     const availableCandidates = discoveredModels
         ? baseCandidates.filter((modelPath) => discoveredModels.has(modelPath))
@@ -376,16 +379,28 @@ export async function generateCompletion(
 
     for (const provider of customProviders) {
         if (!provider.enabled || !provider.baseUrl || !provider.model || !provider.apiKey) continue;
+        const useNativeGemini = isGoogleGeminiBaseUrl(provider.baseUrl);
         candidatesById.set(provider.id, {
             id: `custom:${provider.id}:${provider.model}`,
-            run: () => callOpenAiCompatibleProvider({
-                baseUrl: provider.baseUrl,
-                apiKey: provider.apiKey,
-                model: provider.model,
-                messages,
-                temperature,
-                timeoutMs,
-            }),
+            run: () => useNativeGemini
+                ? callGeminiGenerateContent({
+                    apiKey: provider.apiKey,
+                    preferredModel: provider.model,
+                    maxRetriesPerModel: 0,
+                    timeoutMs,
+                    skipModelDiscovery: true,
+                    payload: {
+                        contents: [{ role: "user", parts: [{ text: buildGeminiConversationPrompt(messages) }] }],
+                    },
+                })
+                : callOpenAiCompatibleProvider({
+                    baseUrl: provider.baseUrl,
+                    apiKey: provider.apiKey,
+                    model: provider.model,
+                    messages,
+                    temperature,
+                    timeoutMs,
+                }),
         });
     }
     if (settings.aiRouterPrimaryEnabled) {
@@ -478,6 +493,7 @@ async function callSelectedChatProvider(
             preferredModel: selectedModel.model,
             maxRetriesPerModel: timeoutMs ? 0 : 1,
             timeoutMs,
+            skipModelDiscovery: Boolean(timeoutMs),
             payload: {
                 contents: [{ role: "user", parts: [{ text: buildGeminiConversationPrompt(messages) }] }],
             },
@@ -492,12 +508,23 @@ async function callSelectedChatProvider(
     return completion.choices[0]?.message?.content || "";
 }
 
+function isGoogleGeminiBaseUrl(baseUrl: string) {
+    try {
+        return new URL(baseUrl.trim()).hostname.toLowerCase() === "generativelanguage.googleapis.com";
+    } catch {
+        return false;
+    }
+}
+
 function resolveOpenAiCompatibleEndpoint(baseUrl: string) {
     const parsed = new URL(baseUrl.trim());
     if (parsed.protocol !== "https:") throw new Error("El proveedor compatible debe usar HTTPS.");
-    parsed.pathname = parsed.pathname.replace(/\/+$/, "");
-    if (!parsed.pathname.endsWith("/chat/completions")) {
-        parsed.pathname = `${parsed.pathname || ""}${parsed.pathname.endsWith("/v1") ? "" : "/v1"}/chat/completions`;
+    const cleanPath = parsed.pathname.replace(/\/+$/, "");
+    if (!cleanPath.endsWith("/chat/completions")) {
+        const alreadyVersioned = /\/(v\d+(?:beta)?|openai)$/i.test(cleanPath);
+        parsed.pathname = `${cleanPath}${alreadyVersioned ? "" : "/v1"}/chat/completions`;
+    } else {
+        parsed.pathname = cleanPath;
     }
     return parsed.toString();
 }
